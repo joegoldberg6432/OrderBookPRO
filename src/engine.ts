@@ -200,9 +200,11 @@ export class Engine implements Sink {
     try {
       if (ex === 'binance') {
         const r: any = await (await fetch(`https://fapi.binance.com/fapi/v1/klines?symbol=${this.sym}&interval=${tf}&limit=300`)).json();
+        if (!Array.isArray(r)) throw new Error(r?.msg || 'unexpected response (region blocked?)');
         v.c = r.map((k: any) => [k[0], +k[1], +k[2], +k[3], +k[4], +k[5], +k[9]]);
       } else {
         const r: any = await (await fetch(`https://api.bybit.com/v5/market/kline?category=linear&symbol=${this.sym}&interval=${BY[tf]}&limit=300`)).json();
+        if (!Array.isArray(r?.result?.list)) throw new Error(r?.retMsg || 'unexpected response');
         v.c = r.result.list.reverse().map((k: any) => [+k[0], +k[1], +k[2], +k[3], +k[4], +k[5], 0]);
       }
     } catch (e: any) { v.err = 'candle load failed: ' + e.message; setTimeout(() => this.candles.delete(key), 5000); }
@@ -276,7 +278,7 @@ export class Engine implements Sink {
     ];
     let cs: number | null = null;
     if (clu) { const nb = clu.bid.filter((x) => Math.abs(x.dist) <= 1).reduce((a, x) => a + x.usd, 0), na = clu.ask.filter((x) => Math.abs(x.dist) <= 1).reduce((a, x) => a + x.usd, 0); cs = nb + na > 0 ? (nb - na) / (nb + na) : null; }
-    const ce: Ex = o.ex === 'combined' ? (this.listed.includes('binance') ? 'binance' : 'bybit') : o.ex;
+    const ce: Ex = o.ex === 'combined' ? (this.listed.includes('binance') && (this.st.binance.s === 'LIVE' || !this.listed.includes('bybit')) ? 'binance' : 'bybit') : o.ex;
     const cv = this.candlesFor(ce, o.tf);
     const est = lpx ? estLiq(cv.c, lpx) : [];
     let up = 0, dn = 0; for (const x of est) { const d = Math.abs(x.p - lpx!) / lpx! * 100 + 0.1; x.side === 'short' ? (up += x.i / d) : (dn += x.i / d); }
