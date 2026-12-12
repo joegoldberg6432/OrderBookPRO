@@ -13,6 +13,10 @@ const BY: Record<string, string> = { '1m': '1', '3m': '3', '5m': '5', '15m': '15
 type Lv = [number, number];
 type Candle = [number, number, number, number, number, number, number]; // t,o,h,l,c,vol,buyVol(0 if unknown)
 type Comp = { n: string; s: number | null; w: number; note: string };
+async function jget(url: string): Promise<any> {
+  const r = await fetch(url), t = await r.text();
+  try { return JSON.parse(t); } catch { throw new Error(`HTTP ${r.status} ${t.slice(0, 90).replace(/\s+/g, ' ')}`); }
+}
 const usd = (n: number) => (n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(0) + 'K' : n.toFixed(0));
 
 class Book {
@@ -68,7 +72,8 @@ function finish(cs: Comp[], pen: number, L: [string, string, string]) {
   if (W < 0.3) return { label: 'N/A', buyer: null, seller: null, conf: null, comps: cs };
   const t = av.reduce((a, c) => a + c.w * c.s!, 0) / W, sg = Math.sign(t);
   const ag = av.filter((c) => Math.sign(c.s!) === sg).reduce((a, c) => a + c.w, 0) / W;
-  const conf = (100 * (0.6 * Math.min(1, Math.abs(t) / 0.4) + 0.4 * ag)) * (1 - pen);
+  const tw = cs.reduce((a, c) => a + c.w, 0);
+  const conf = (100 * (0.6 * Math.min(1, Math.abs(t) / 0.4) + 0.4 * ag)) * (1 - pen) * (W / tw); // less data = less confidence
   return { label: t > 0.12 ? L[0] : t < -0.12 ? L[1] : L[2], buyer: Math.round(50 + 50 * t), seller: Math.round(50 - 50 * t), conf: Math.round(conf), comps: cs };
 }
 
@@ -107,8 +112,10 @@ export class Engine implements Sink {
     if (n >= WHALE_FLOOR) { this.whaleT.unshift(t); if (this.whaleT.length > 300) this.whaleT.pop(); if (n >= 250000) this.ev('whale', `${t.ex} market ${t.side} $${usd(n)} @ ${t.price}`, t.ex); }
     for (const [key, v] of this.candles) {
       const [ex, tf] = key.split(':');
-      if (ex !== t.ex || v.loading || !v.c.length) continue;
-      const bt = Math.floor(t.ts / TF[tf]) * TF[tf], k = v.c[v.c.length - 1];
+      if (ex !== t.ex || v.loading) continue;
+      const bt = Math.floor(t.ts / TF[tf]) * TF[tf];
+      if (!v.c.length) { v.c.push([bt, t.price, t.price, t.price, t.price, t.qty, t.side === 'buy' ? t.qty : 0]); continue; } // history unavailable: build live
+      const k = v.c[v.c.length - 1];
       if (k[0] === bt) { k[2] = Math.max(k[2], t.price); k[3] = Math.min(k[3], t.price); k[4] = t.price; k[5] += t.qty; if (k[6] || t.side === 'buy') k[6] += t.side === 'buy' ? t.qty : 0; }
       else if (bt > k[0]) { v.c.push([bt, t.price, t.price, t.price, t.price, t.qty, t.side === 'buy' ? t.qty : 0]); if (v.c.length > 400) v.c.shift(); }
     }
@@ -156,7 +163,7 @@ export class Engine implements Sink {
           if ((this.hits.get(`${e}:${r.price}`) || 0) >= r.size * 0.5) { this.spoof.delete(r.key); this.ev('whale', `${e} ${side} wall $${usd(r.size)} @ ${r.price} consumed by executed trades`, e); continue; }
           r.cancels++;
           const s = spoofScore(r);
-          if (s >= 60) this.ev('spoof', `Suspected spoof (probabilistic ${s}): ${side} wall $${usd(r.size)} @ ${r.price} withdrawn after ${(r.life / 1e3).toFixed(1)}s, ${r.dist.toFixed(2)}% from price`, e);
+          if (s >= 60 && r.dist >= 0.01) this.ev('spoof', `Suspected spoof (probabilistic ${s}): ${side} wall $${usd(r.size)} @ ${r.price} withdrawn after ${(r.life / 1e3).toFixed(1)}s, ${r.dist.toFixed(2)}% from price`, e);
         }
       }
     }
@@ -199,15 +206,15 @@ export class Engine implements Sink {
   private async seed(ex: Ex, tf: string, key: string, v: { c: Candle[]; loading: boolean; err?: string }) {
     try {
       if (ex === 'binance') {
-        const r: any = await (await fetch(`https://fapi.binance.com/fapi/v1/klines?symbol=${this.sym}&interval=${tf}&limit=300`)).json();
+        const r: any = await jget(`https://fapi.binance.com/fapi/v1/klines?symbol=${this.sym}&interval=${tf}&limit=300`);
         if (!Array.isArray(r)) throw new Error(r?.msg || 'unexpected response (region blocked?)');
         v.c = r.map((k: any) => [k[0], +k[1], +k[2], +k[3], +k[4], +k[5], +k[9]]);
       } else {
-        const r: any = await (await fetch(`https://api.bybit.com/v5/market/kline?category=linear&symbol=${this.sym}&interval=${BY[tf]}&limit=300`)).json();
+        const r: any = await jget(`https://api.bybit.com/v5/market/kline?category=linear&symbol=${this.sym}&interval=${BY[tf]}&limit=300`);
         if (!Array.isArray(r?.result?.list)) throw new Error(r?.retMsg || 'unexpected response');
         v.c = r.result.list.reverse().map((k: any) => [+k[0], +k[1], +k[2], +k[3], +k[4], +k[5], 0]);
       }
-    } catch (e: any) { v.err = 'candle load failed: ' + e.message; setTimeout(() => this.candles.delete(key), 5000); }
+    } catch (e: any) { v.err = 'candle history failed: ' + e.message; console.error(ex, v.err); }
     v.loading = false;
   }
 
@@ -282,7 +289,7 @@ export class Engine implements Sink {
     const cv = this.candlesFor(ce, o.tf);
     const est = lpx ? estLiq(cv.c, lpx) : [];
     let up = 0, dn = 0; for (const x of est) { const d = Math.abs(x.p - lpx!) / lpx! * 100 + 0.1; x.side === 'short' ? (up += x.i / d) : (dn += x.i / d); }
-    const spoofActive = [...this.spoof.values()].filter((r) => live.includes(r.ex) && r.active && r.cancels > 0 && spoofScore(r) >= 50).length;
+    const spoofActive = [...this.spoof.values()].filter((r) => live.includes(r.ex) && r.active && r.cancels > 0 && r.dist >= 0.01 && spoofScore(r) >= 50).length;
     const pen = Math.min(0.3, 0.1 * spoofActive);
     out.control = finish(base, pen, ['BUYERS IN CONTROL', 'SELLERS IN CONTROL', 'BALANCED / NO CLEAR CONTROL']);
     out.intel = finish([...base,
@@ -290,7 +297,7 @@ export class Engine implements Sink {
       { n: 'Liquidation proximity (est.)', s: up + dn > 0 ? (up - dn) / (up + dn) : null, w: 0.1, note: 'modelled liq magnets above vs below' }], pen, ['BUYERS DOMINANT', 'SELLERS DOMINANT', 'NEUTRAL / MIXED']);
     out.intel.spoofPenalty = pen;
     // spoof table
-    out.spoof = [...this.spoof.values()].filter((r) => exs.includes(r.ex) && r.cancels > 0).sort((a, b) => b.last - a.last).slice(0, 25).map((r) => ({
+    out.spoof = [...this.spoof.values()].filter((r) => exs.includes(r.ex) && r.cancels > 0 && r.dist >= 0.01).sort((a, b) => b.last - a.last).slice(0, 25).map((r) => ({
       ex: r.ex, side: r.side, p: r.price, usd: r.size, first: r.first, last: r.last, n: r.appear, cancels: r.cancels, freq: r.cancels / Math.max(1, r.appear), dist: r.dist, score: spoofScore(r), active: r.active,
       why: `Wall of $${usd(r.size)} seen ${r.appear}x, withdrawn ${r.cancels}x (last lifetime ${(r.life / 1e3).toFixed(1)}s) at ${r.dist.toFixed(2)}% from price without matching executed volume. Probabilistic signal, not confirmed manipulation.` }));
     out.events = this.events.filter((e) => !e.ex || exs.includes(e.ex)).slice(0, 60);
